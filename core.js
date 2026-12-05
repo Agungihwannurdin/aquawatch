@@ -20,8 +20,8 @@ function renderLive(){const {r,age,fresh,ok,h,state}=dataStatus(),label=!loaded?
  if($('river')){const Y=v=>270-Math.min(cfg.reference,Math.max(0,v))*185/cfg.reference;for(const [id,v] of [['warn',cfg.warning],['crit',cfg.critical]]){const y=Y(v);$(id+'Line').setAttribute('y1',y);$(id+'Line').setAttribute('y2',y);$(id+'Text').setAttribute('y',y-5);set(id+'Text',fmt(v,0)+' cm')};const y=Y(h);$('water').setAttribute('d',ok?`M0 ${y} Q25 ${y-4} 50 ${y} T100 ${y} T150 ${y} T200 ${y} T250 ${y} T300 ${y} T350 ${y} T400 ${y} T450 ${y} T500 ${y} T550 ${y} T600 ${y} V270H0Z`:'');$('beam').setAttribute('y2',ok?y:53);set('riverHeight',ok?fmt(h)+' cm dari titik nol':'Data muka air tidak tersedia')}
  syncSiren();
 }
-// Sirene website: 800–1600 Hz, berulang selama kondisi bahaya.
-const SIREN_VOLUME = 0.85; // 0–1, mulai dengan volume perangkat rendah
+// Alarm elektronik: tiga denyut, dua nada tetap bergantian.
+const SIREN_VOLUME = 1.00; // 0–1, mulai dengan volume perangkat rendah
 let siren = null, testTimer = null, testing = false;
 
 async function enableSound(){
@@ -39,36 +39,50 @@ async function enableSound(){
     return false;
   }
 }
+// Buat pola alarm 2 detik: tiga denyut tegas, tanpa sweep frekuensi.
+// Harmonik ganjil dibatasi oleh Nyquist; normalisasi puncak mencegah clipping.
+function makeAlarmBuffer(context){
+  const sr = context.sampleRate;
+  const buffer = context.createBuffer(1, Math.round(sr * 2), sr);
+  const samples = buffer.getChannelData(0);
+  const pulses = [[0, 0.40, 1500], [0.50, 0.90, 2300], [1.00, 1.45, 1500]];
+  for(const [start, end, hz] of pulses){
+    const first = Math.round(start * sr), last = Math.round(end * sr);
+    const harmonics = [1, 3, 5, 7].filter(k => k * hz < sr / 2);
+    let peak = 0;
+    for(let i = first; i < last; i++){
+      const t = (i - first) / sr;
+      const phase = 2 * Math.PI * hz * t;
+      let v = 0;
+      for(const k of harmonics) v += Math.sin(k * phase) / k;
+      // Ramp 12 ms agar transisi tidak menghasilkan klik tajam.
+      const envelope = Math.min(1, t / 0.012, (last - 1 - i) / sr / 0.012);
+      samples[i] = v * Math.max(0, envelope);
+      peak = Math.max(peak, Math.abs(samples[i]));
+    }
+    if(peak > 0) for(let i = first; i < last; i++) samples[i] /= peak;
+  }
+  return buffer;
+}
 function startSiren(){
   if(siren || !sound || !audio || audio.state !== 'running') return;
-  const carrier = audio.createOscillator();
-  const sweep = audio.createOscillator();
-  const depth = audio.createGain();
+  const source = audio.createBufferSource();
   const gain = audio.createGain();
-  const t = audio.currentTime;
-  carrier.type = 'triangle';
-  carrier.frequency.value = 1200;
-  sweep.type = 'triangle';
-  sweep.frequency.value = 0.8;
-  depth.gain.value = 400;
-  gain.gain.setValueAtTime(0,t);
-  gain.gain.linearRampToValueAtTime(SIREN_VOLUME,t+0.08);
-  sweep.connect(depth);
-  depth.connect(carrier.frequency);
-  carrier.connect(gain);
+  source.buffer = makeAlarmBuffer(audio);
+  source.loop = true;
+  gain.gain.value = SIREN_VOLUME;
+  source.connect(gain);
   gain.connect(audio.destination);
-  siren = {carrier,sweep,depth,gain};
-  sweep.start(t);
-  carrier.start(t);
+  siren = {source, gain};
+  source.start();
 }
 function stopSiren(){
   if(!siren) return;
-  const {carrier,sweep,depth,gain} = siren;
+  const {source, gain} = siren;
   siren = null;
-  // Putuskan keluaran segera saat tombol bisukan ditekan.
   gain.disconnect();
-  carrier.stop(); sweep.stop();
-  carrier.disconnect(); sweep.disconnect(); depth.disconnect();
+  source.stop();
+  source.disconnect();
 }
 function syncSiren(){
   if(sound && (alarm || testing)) startSiren();
