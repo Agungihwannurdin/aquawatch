@@ -1,0 +1,6 @@
+{
+  "station": "Stasiun AW-01",
+  "reference": 100,
+  "warning": 50,
+  "critical": 80
+}
