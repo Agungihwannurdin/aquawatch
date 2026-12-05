@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id), CHANNEL=3610577, BASE=`https://api.thingspeak.com/channels/${CHANNEL}/feeds.json`, DEFAULT={station:'Stasiun AW-01',reference:100,warning:50,critical:80}, STORE='aquawatch-green-config-v1', AUTH='aquawatch-green-admin-v1';
-let published={...DEFAULT},cfg={...DEFAULT},local=false,records=[],failed=false,loaded=false,busy=false,alarm=false,sound=false,audio=null,lastState='unknown',historyError=false;
+let published={...DEFAULT},cfg={...DEFAULT},local=false,records=[],failed=false,loaded=false,busy=false,alarm=false,sound=false,audio=null,historyError=false;
 const num=v=>v===null||v===undefined||String(v).trim()===''?NaN:Number(v),fmt=(v,n=1)=>Number.isFinite(v)?v.toLocaleString('id-ID',{minimumFractionDigits:n,maximumFractionDigits:n}):'—',stamp=t=>Number.isFinite(t)?new Date(t).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',hour12:false}):'—',set=(id,v)=>{if($(id))$(id).textContent=v},validConfig=c=>c&&typeof c.station==='string'&&c.station.trim().length>0&&c.station.length<=60&&[c.reference,c.warning,c.critical].every(Number.isFinite)&&c.reference>=5&&c.reference<=400&&c.warning>=1&&c.critical>c.warning&&c.critical<=c.reference-2;
 const stateNames={normal:'Normal',warning:'Siaga',danger:'Bahaya',unknown:'Tidak diketahui'};
 function readLocal(){try{const c=JSON.parse(localStorage.getItem(STORE));local=validConfig(c);cfg=local?c:{...published}}catch{local=false;cfg={...published}}if($('localNotice'))$('localNotice').hidden=!local;}
@@ -18,10 +18,82 @@ function renderLive(){const {r,age,fresh,ok,h,state}=dataStatus(),label=!loaded?
  if($('statusBanner'))$('statusBanner').className='status '+state;set('statusTitle',title);set('statusDetail',detail);set('lastTime',r?stamp(r.t):'—');set('height',ok?fmt(h)+' cm':'—');set('distance',ok?fmt(r.d)+' cm':'—');set('rate',ok&&Number.isFinite(rateOf(r))?(rateOf(r)>0?'+':'')+fmt(rateOf(r)):'—');set('rssi',!failed&&fresh&&Number.isFinite(r?.r)?fmt(r.r,0):'—');set('stationConnection',label);set('sensorState',ok?'Valid':!failed&&fresh&&r?'Tidak valid':'Tidak diketahui');set('age',Number.isFinite(age)?fmt(Math.max(0,age),0):'—');set('stationName',cfg.station);set('refMetric',fmt(cfg.reference)+' cm');set('warnMetric',fmt(cfg.warning));set('critMetric',fmt(cfg.critical));
  if($('thresholds')){$('thresholds').replaceChildren(...[['normal','Normal','< '+fmt(cfg.warning)+' cm','Pantau kondisi secara berkala.'],['warning','Siaga',fmt(cfg.warning)+' – < '+fmt(cfg.critical)+' cm','Tingkatkan kewaspadaan.'],['danger','Bahaya','≥ '+fmt(cfg.critical)+' cm','Ikuti informasi resmi dan arahan petugas.']].map(([s,n,v,desc])=>{const d=document.createElement('div');d.className='thresholdrow';const left=document.createElement('div'),tag=document.createElement('span'),small=document.createElement('small'),right=document.createElement('strong');tag.className='tag '+s;tag.textContent=n;small.textContent=desc;right.textContent=v;left.append(tag,small);d.append(left,right);return d}))}
  if($('river')){const Y=v=>270-Math.min(cfg.reference,Math.max(0,v))*185/cfg.reference;for(const [id,v] of [['warn',cfg.warning],['crit',cfg.critical]]){const y=Y(v);$(id+'Line').setAttribute('y1',y);$(id+'Line').setAttribute('y2',y);$(id+'Text').setAttribute('y',y-5);set(id+'Text',fmt(v,0)+' cm')};const y=Y(h);$('water').setAttribute('d',ok?`M0 ${y} Q25 ${y-4} 50 ${y} T100 ${y} T150 ${y} T200 ${y} T250 ${y} T300 ${y} T350 ${y} T400 ${y} T450 ${y} T500 ${y} T550 ${y} T600 ${y} V270H0Z`:'');$('beam').setAttribute('y2',ok?y:53);set('riverHeight',ok?fmt(h)+' cm dari titik nol':'Data muka air tidak tersedia')}
- if(sound&&alarm&&lastState!=='danger'&&state==='danger')tone();lastState=state;
+ syncSiren();
 }
-async function enableSound(){try{audio??=new (window.AudioContext||window.webkitAudioContext)();await audio.resume();sound=true;set('sound','Bisukan suara');return true}catch{set('sound','Suara tidak tersedia');return false}}
-function tone(){if(!sound||!audio||audio.state!=='running')return;for(let i=0;i<3;i++){const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime+i*.29;o.frequency.value=i%2?710:940;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.1,t+.025);g.gain.exponentialRampToValueAtTime(.0001,t+.19);o.connect(g);g.connect(audio.destination);o.start(t);o.stop(t+.20)}}
+// Sirene website: 800–1600 Hz, berulang selama kondisi bahaya.
+const SIREN_VOLUME = 0.85; // 0–1, mulai dengan volume perangkat rendah
+let siren = null, testTimer = null, testing = false;
+
+async function enableSound(){
+  try {
+    audio ??= new (window.AudioContext || window.webkitAudioContext)();
+    await audio.resume();
+    sound = audio.state === 'running';
+    set('sound', sound ? 'Bisukan suara' : 'Aktifkan suara');
+    syncSiren();
+    return sound;
+  } catch {
+    sound = false;
+    stopSiren();
+    set('sound','Suara tidak tersedia');
+    return false;
+  }
+}
+function startSiren(){
+  if(siren || !sound || !audio || audio.state !== 'running') return;
+  const carrier = audio.createOscillator();
+  const sweep = audio.createOscillator();
+  const depth = audio.createGain();
+  const gain = audio.createGain();
+  const t = audio.currentTime;
+  carrier.type = 'triangle';
+  carrier.frequency.value = 1200;
+  sweep.type = 'triangle';
+  sweep.frequency.value = 0.8;
+  depth.gain.value = 400;
+  gain.gain.setValueAtTime(0,t);
+  gain.gain.linearRampToValueAtTime(SIREN_VOLUME,t+0.08);
+  sweep.connect(depth);
+  depth.connect(carrier.frequency);
+  carrier.connect(gain);
+  gain.connect(audio.destination);
+  siren = {carrier,sweep,depth,gain};
+  sweep.start(t);
+  carrier.start(t);
+}
+function stopSiren(){
+  if(!siren) return;
+  const {carrier,sweep,depth,gain} = siren;
+  siren = null;
+  // Putuskan keluaran segera saat tombol bisukan ditekan.
+  gain.disconnect();
+  carrier.stop(); sweep.stop();
+  carrier.disconnect(); sweep.disconnect(); depth.disconnect();
+}
+function syncSiren(){
+  if(sound && (alarm || testing)) startSiren();
+  else stopSiren();
+}
+function muteSound(){
+  sound = false;
+  testing = false;
+  clearTimeout(testTimer);
+  testTimer = null;
+  stopSiren();
+  set('sound','Aktifkan suara');
+}
+async function testSiren(){
+  if(!await enableSound()) return;
+  clearTimeout(testTimer);
+  testing = true;
+  syncSiren();
+  testTimer = setTimeout(()=>{
+    testing = false;
+    testTimer = null;
+    syncSiren();
+  },3000);
+}
+window.addEventListener('pagehide',muteSound);
 function csvDownload(name,rows){download(name,rows.map(row=>row.map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(',')).join('\r\n'),'text/csv;charset=utf-8')}
 function download(name,content,type){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 function makeTable(id,rows,empty='Belum ada data.'){const body=$(id);if(!body)return;body.replaceChildren();if(!rows.length){const tr=body.insertRow(),td=tr.insertCell();td.colSpan=body.closest('table').querySelectorAll('th').length;td.textContent=empty;return}for(const row of rows){const tr=body.insertRow();for(const v of row){const td=tr.insertCell();td.textContent=v}}}
